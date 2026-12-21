@@ -1,0 +1,21 @@
+# Terraform
+**/.terraform/*
+*.tfstate
+*.tfstate.*
+*.tfvars
+*.tfvars.json
+tfplan
+*.tfplan
+crash.log
+crash.*.log
+
+# Credentials
+*.pem
+*.key
+.env
+.env.*
+.aws/
+.ssh/
+
+# Operating system
+.DS_Store
