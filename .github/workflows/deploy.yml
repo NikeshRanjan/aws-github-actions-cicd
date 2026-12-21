@@ -157,13 +157,24 @@ jobs:
             -p 80:80 \
             "$IMAGE_NAME:$IMAGE_TAG"
 
-          echo "Checking application"
+                    echo "Checking application"
 
-          curl --fail \
-            --retry 10 \
-            --retry-connrefused \
-            --retry-delay 2 \
-            http://localhost:80/
+          healthy=false
+          for attempt in {1..15}; do
+            if curl -fsS --connect-timeout 3 --max-time 5 http://127.0.0.1:80/; then
+              healthy=true
+              break
+            fi
+            echo "Application not ready yet; retrying ($attempt/15)"
+            sleep 2
+          done
+
+          if [ "$healthy" != "true" ]; then
+            echo "Application did not become ready. Container status and logs:"
+            docker ps -a --filter name=devops-web-app
+            docker logs --tail 100 devops-web-app
+            exit 1
+          fi
 
           docker ps
 
