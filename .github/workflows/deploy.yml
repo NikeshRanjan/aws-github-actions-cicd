@@ -1,0 +1,212 @@
+name: Build and Deploy to AWS EC2
+
+on:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+  packages: write
+  id-token: write
+
+concurrency:
+  group: production-deployment
+  cancel-in-progress: false
+
+env:
+  AWS_REGION: ap-south-1
+  REGISTRY: ghcr.io
+
+jobs:
+
+  build-and-deploy:
+
+    runs-on: ubuntu-latest
+
+    steps:
+
+      # Stage 1: Checkout source code
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      # Stage 2: Generate lowercase image name
+      - name: Set Docker image name
+        run: |
+          echo "IMAGE_NAME=ghcr.io/${GITHUB_REPOSITORY,,}" \
+            >> "$GITHUB_ENV"
+
+      # Stage 3: Login to GHCR
+      - name: Login to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # Stage 4: Configure Docker Buildx
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      # Stage 5: Build and push Docker image
+      - name: Build and push Docker image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          platforms: linux/amd64
+          tags: |
+            ${{ env.IMAGE_NAME }}:${{ github.sha }}
+            ${{ env.IMAGE_NAME }}:latest
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+
+      # Stage 6: Authenticate with AWS
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      # Stage 7: Detect runner public IP
+      - name: Get GitHub runner public IP
+        id: runner_ip
+        run: |
+          IP=$(curl -4 -fsS https://checkip.amazonaws.com)
+          echo "ip=$IP" >> "$GITHUB_OUTPUT"
+
+      # Stage 8: Temporarily allow SSH
+      - name: Authorize temporary SSH access
+        id: ssh_rule
+        env:
+          SG_ID: ${{ secrets.EC2_SECURITY_GROUP_ID }}
+          RUNNER_IP: ${{ steps.runner_ip.outputs.ip }}
+        run: |
+          RULE_ID=$(aws ec2 authorize-security-group-ingress \
+            --group-id "$SG_ID" \
+            --protocol tcp \
+            --port 22 \
+            --cidr "$RUNNER_IP/32" \
+            --query 'SecurityGroupRules[0].SecurityGroupRuleId' \
+            --output text)
+
+          echo "rule_id=$RULE_ID" >> "$GITHUB_OUTPUT"
+
+      # Stage 9: Configure SSH
+      - name: Configure SSH connection
+        env:
+          SSH_KEY: ${{ secrets.EC2_SSH_KEY }}
+          KNOWN_HOSTS: ${{ secrets.EC2_KNOWN_HOSTS }}
+        run: |
+          mkdir -p ~/.ssh
+          chmod 700 ~/.ssh
+
+          printf '%s\n' "$SSH_KEY" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+
+          printf '%s\n' "$KNOWN_HOSTS" > ~/.ssh/known_hosts
+          chmod 600 ~/.ssh/known_hosts
+
+      # Stage 10: Authenticate EC2 with GHCR
+      - name: Login to GHCR from EC2
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GHCR_USER: ${{ github.actor }}
+          EC2_HOST: ${{ secrets.EC2_HOST }}
+          EC2_USER: ${{ secrets.EC2_USER }}
+        run: |
+          printf '%s\n' "$GHCR_TOKEN" | \
+          ssh -i ~/.ssh/deploy_key \
+            -o BatchMode=yes \
+            -o StrictHostKeyChecking=yes \
+            -o ConnectTimeout=30 \
+            "$EC2_USER@$EC2_HOST" \
+            "docker login ghcr.io \
+            -u '$GHCR_USER' --password-stdin"
+
+      # Stage 11: Deploy new Docker container
+      - name: Deploy application to EC2
+        env:
+          EC2_HOST: ${{ secrets.EC2_HOST }}
+          EC2_USER: ${{ secrets.EC2_USER }}
+        run: |
+          ssh -i ~/.ssh/deploy_key \
+            -o BatchMode=yes \
+            -o StrictHostKeyChecking=yes \
+            "$EC2_USER@$EC2_HOST" \
+            bash -s -- "$IMAGE_NAME" "$GITHUB_SHA" <<'EOF'
+
+          set -euo pipefail
+
+          IMAGE_NAME="$1"
+          IMAGE_TAG="$2"
+
+          echo "Pulling Docker image"
+
+          docker pull "$IMAGE_NAME:$IMAGE_TAG"
+
+          echo "Removing previous container"
+
+          docker rm -f devops-web-app 2>/dev/null || true
+
+          echo "Starting updated container"
+
+          docker run -d \
+            --name devops-web-app \
+            --restart unless-stopped \
+            -p 80:80 \
+            "$IMAGE_NAME:$IMAGE_TAG"
+
+          echo "Checking application"
+
+          curl --fail \
+            --retry 10 \
+            --retry-connrefused \
+            --retry-delay 2 \
+            http://localhost:80/
+
+          docker ps
+
+          EOF
+
+      # Stage 12: Verify public application
+      - name: Verify public application
+        env:
+          EC2_HOST: ${{ secrets.EC2_HOST }}
+        run: |
+          curl --fail \
+            --retry 5 \
+            --retry-connrefused \
+            --retry-delay 3 \
+            "http://$EC2_HOST/"
+
+      # Stage 13: Remove GHCR credentials from EC2
+      - name: Logout from GHCR on EC2
+        if: always() && steps.ssh_rule.outputs.rule_id != ''
+        env:
+          EC2_HOST: ${{ secrets.EC2_HOST }}
+          EC2_USER: ${{ secrets.EC2_USER }}
+        run: |
+          ssh -i ~/.ssh/deploy_key \
+            -o BatchMode=yes \
+            -o StrictHostKeyChecking=yes \
+            -o ConnectTimeout=15 \
+            "$EC2_USER@$EC2_HOST" \
+            "docker logout ghcr.io"
+
+      # Stage 14: Remove temporary SSH rule
+      - name: Revoke temporary SSH access
+        if: always() && steps.ssh_rule.outputs.rule_id != ''
+        env:
+          SG_ID: ${{ secrets.EC2_SECURITY_GROUP_ID }}
+          RULE_ID: ${{ steps.ssh_rule.outputs.rule_id }}
+        run: |
+          aws ec2 revoke-security-group-ingress \
+            --group-id "$SG_ID" \
+            --security-group-rule-ids "$RULE_ID"
+
+      # Stage 15: Remove local SSH private key
+      - name: Cleanup SSH credentials
+        if: always()
+        run: |
+          rm -f ~/.ssh/deploy_key
